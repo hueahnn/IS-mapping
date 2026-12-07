@@ -1,5 +1,6 @@
 # purpose: combine scripts/nested_is.py per-cluster tables (one per sample, or
-# one combined table from a --zip_dir run) into two summaries:
+# one combined table from a --table_dir run; .parquet or .tsv/.tsv.gz) into two
+# summaries:
 #
 #   class_summary.tsv        clusters and samples per class, and the fraction
 #                            of all no_hit clusters in each
@@ -15,7 +16,7 @@
 #
 # usage:
 #   python summarize_nested_is.py --table_list tables.txt --output_dir nested_is_summary
-#   python summarize_nested_is.py --tables nested_is.clusters.tsv.gz --output_dir .
+#   python summarize_nested_is.py --tables nested_is.clusters.parquet --output_dir .
 
 import argparse
 import os
@@ -23,6 +24,8 @@ import sys
 
 import numpy as np
 import pandas as pd
+
+from table_io import read_table
 
 CLASSES = ["internal", "terminal", "self", "distal_only", "no_is_hit", "too_short"]
 USECOLS = ["sample", "is_element", "side", "class", "target", "target_db", "target_len",
@@ -47,9 +50,12 @@ def main():
 
     parts = []
     for i, path in enumerate(tables):
-        part = pd.read_csv(path, sep="\t", usecols=USECOLS,
-                           dtype={"target": str, "target_db": str})
-        if not part.empty:  # header-only: a sample with no no_hit clusters
+        if path.endswith(".parquet"):
+            part = read_table(path, columns=USECOLS)
+        else:
+            part = pd.read_csv(path, sep="\t", usecols=USECOLS,
+                               dtype={"target": str, "target_db": str})
+        if not part.empty:  # no rows: a sample with no no_hit clusters
             parts.append(part)
         if (i + 1) % 10000 == 0:
             print(f"  {i + 1}/{len(tables)} tables read", file=sys.stderr, flush=True)

@@ -152,6 +152,8 @@ REF_GBFFS = [
 			  f"annotation for reference genome {acc}")
 	for acc in REF_ACCESSIONS
 ]
+# a sample whose own assembly is a reference is placed on that assembly only
+OWN_ASSEMBLY_ARG = "--own_assembly_only" if _setting("reference_genomes", "own_assembly_only") else ""
 REF_ACCESSIONS_STR = " ".join(REF_ACCESSIONS)  # shell {}-formatting can't eval " ".join(...) inline
 
 # run_accession -> assembled genome length, for blast_clusters_to_ref's
@@ -172,6 +174,21 @@ MAX_EDIT_FRAC = _number("clustering", "max_edit_frac")
 MERGE_EDIT_FRAC = _number("clustering", "merge_edit_frac")
 MIN_CLUSTER_SIZE = _number("clustering", "min_cluster_size", kind=int)
 RECRUIT_EDIT_FRAC = _number("clustering", "recruit_edit_frac")
+# low-quality overhangs (adapter read-through / poly-G), held out of clustering
+# and recruited -- passed identically to both scripts so they flag the same reads
+LOWQ_ADAPTERS = " ".join(_setting("clustering", "low_quality", "adapters") or [])
+LOWQ_HOMOPOLYMER_LEN = _number("clustering", "low_quality", "homopolymer_len", kind=int)
+LOWQ_MIN_CLEAN_LEN = _number("clustering", "low_quality", "min_clean_len", kind=int)
+LOWQ_ARGS = f"--adapters {LOWQ_ADAPTERS} --homopolymer_len {LOWQ_HOMOPOLYMER_LEN}"
+# junction-proximal core check -- passed identically to both scripts so a read is
+# held to the same core rule whether it is clustered or recruited. Like every
+# other setting, a missing clustering.core key is reported as a config problem.
+CORE_ARGS = " ".join(
+	f"--{key} {value}"
+	for key in ("core_len", "core_max_edits", "junction_jitter")
+	for value in [_number("clustering", "core", key, kind=int)]
+	if value is not None
+)
 
 # Max bp between a left and right overhang's junction positions for them to count
 # as the same insertion junction. Passed to BOTH blast_clusters_to_ref (which uses
@@ -202,10 +219,14 @@ if _problems:
 						+ "\n(settings: config/config.yaml, databases: config/databases.tsv)")
 
 if EXISTING_OVERHANGS:
-	ACCESSIONS = sorted(f[:-len(".tar.gz")] for f in os.listdir(EXISTING_OVERHANGS)
-						if f.endswith(".tar.gz") and "." not in f[:-len(".tar.gz")])
+	# {sample}.parquet overhang tables, or an older run's {sample}.tar.gz
+	# archives (converted by import_overhangs)
+	ACCESSIONS = sorted({f[:-len(ext)] for f in os.listdir(EXISTING_OVERHANGS)
+						 for ext in (".parquet", ".tar.gz")
+						 if f.endswith(ext) and "." not in f[:-len(ext)]})
 	if not ACCESSIONS:
-		raise WorkflowError(f"no {{sample}}.tar.gz overhang archives in {EXISTING_OVERHANGS}")
+		raise WorkflowError(f"no {{sample}}.parquet overhang tables or {{sample}}.tar.gz "
+							f"overhang archives in {EXISTING_OVERHANGS}")
 elif SAMPLES:
 	ACCESSIONS = list(SAMPLES)
 else:
@@ -213,20 +234,17 @@ else:
 		ACCESSIONS = [line.strip() for line in f if line.strip()]
 
 FASTQ_DIR = os.path.join(OUTPUT_DIR, "fastq-files")                     # fasterq, bwa_isfinder, remove_fastqs
-BAM_DIR = os.path.join(OUTPUT_DIR, "bam-files")                         # bwa_isfinder, clip_and_cluster
+BAM_DIR = os.path.join(OUTPUT_DIR, "bam-files")                         # bwa_isfinder, clip_overhangs
 REMOVE_DIR = os.path.join(OUTPUT_DIR, "removed")                        # remove_fastqs
 READ_STATS_DIR = os.path.join(OUTPUT_DIR, "read_stats")                 # read_stats, blast_clusters_to_ref
-OVERHANG_DIR = os.path.join(OUTPUT_DIR, "overhangs")                    # clip_and_cluster
-# where the overhang archives are read from: this run's own, or an earlier run's
-OVERHANG_ARCHIVE = os.path.join(EXISTING_OVERHANGS or OVERHANG_DIR, "{id}.tar.gz")  # recruit_ambiguous, cluster_existing_overhangs
-CLUSTER_DIR = os.path.join(OUTPUT_DIR, "clusters")                      # clip_and_cluster, recruit_ambiguous
-# recruit_ambiguous writes an augmented copy of clusters/{id}/{id}.reads.tsv
-# here, with the ambiguous-MAPQ overhangs folded into the clusters they match.
-# A separate directory because two rules cannot declare the same output file;
-# blast_clusters_to_ref reads from here instead of CLUSTER_DIR.
-RECRUITED_DIR = os.path.join(OUTPUT_DIR, "clusters_recruited")          # recruit_ambiguous, blast_clusters_to_ref
-GENE_DISRUPTION_DIR = os.path.join(OUTPUT_DIR, "gene_disruption")       # blast_clusters_to_ref
-PAIRED_DIR = os.path.join(OUTPUT_DIR, "gene_disruption_paired")         # add_pairing_column
+# Per-sample results are Parquet tables, one file per sample per table, with
+# IS element and side as columns (see scripts/table_io.py for every table's
+# columns). Steps whose output a later step extends -- clustering before
+# recruitment, hits before pairing -- write temp() files that are deleted once
+# the extended table exists.
+OVERHANG_DIR = os.path.join(OUTPUT_DIR, "overhangs")                    # clip_overhangs, import_overhangs
+CLUSTER_DIR = os.path.join(OUTPUT_DIR, "clusters")                      # cluster_overhangs, recruit_ambiguous
+GENE_DISRUPTION_DIR = os.path.join(OUTPUT_DIR, "gene_disruption")       # blast_clusters_to_ref, add_pairing_column
 NESTED_DIR = os.path.join(OUTPUT_DIR, "nested_is")                      # nested_is
 NESTED_SUMMARY_DIR = os.path.join(OUTPUT_DIR, "nested_is_summary")      # summarize_nested_is
 # BLAST db of every configured database, for nested_is. Built from the
@@ -245,11 +263,21 @@ NESTED_BLASTDB = os.path.join(INDEX_DIR, "nested_is", "IS_Tn")          # nested
 # (reference_table fails otherwise), since every downstream output is keyed by
 # them.
 
-# accession IDs never contain a dot, so {id} can't ambiguously match a
-# "{id}.tar.gz" archive output.
+# accession IDs never contain a dot, so {id} can't ambiguously match the
+# "{id}.stats.parquet"-style outputs that share a folder with "{id}.parquet".
 wildcard_constraints:
 	id = r"[^/.]+",
 	db = r"[A-Za-z0-9_-]+"
+
+def overhang_table(id):
+	"""A sample's overhangs table: this run's own, or with existing_overhangs
+	set, the earlier run's table if it has one (an older run's .tar.gz archive
+	is converted into this run's OVERHANG_DIR by import_overhangs)."""
+	if EXISTING_OVERHANGS:
+		existing = os.path.join(EXISTING_OVERHANGS, f"{id}.parquet")
+		if os.path.exists(existing):
+			return existing
+	return os.path.join(OVERHANG_DIR, f"{id}.parquet")
 
 rule all:
 	input:
@@ -258,13 +286,12 @@ rule all:
 			expand(os.path.join(BAM_DIR, "{id}.bam"), id=ACCESSIONS), # make sure bam file is generated
 			expand(os.path.join(REMOVE_DIR, "{id}.layout"), id=ACCESSIONS), # make sure fastq files are deleted
 			expand(os.path.join(READ_STATS_DIR, "{id}.tsv"), id=ACCESSIONS), # read/base counts, captured before the fastqs go
-			expand(os.path.join(OVERHANG_DIR, "{id}.tar.gz"), id=ACCESSIONS), # filtering, extracting, and archiving overhangs
 		],
-		expand(os.path.join(CLUSTER_DIR, "{id}.tar.gz"), id=ACCESSIONS), # overhang clustering + archiving
-		expand(os.path.join(RECRUITED_DIR, "{id}", "{id}.cluster_coverage.tsv"), id=ACCESSIONS), # per-cluster counts after ambiguous-read recruitment
-		expand(os.path.join(GENE_DISRUPTION_DIR, "{id}.zip"), id=ACCESSIONS), # BLAST clusters against masked ref genomes, classify gene disruptions
-		expand(os.path.join(PAIRED_DIR, "{id}.zip"), id=ACCESSIONS), # pair up left/right overhang clusters at the same junction
-		expand(os.path.join(NESTED_DIR, "{id}.tsv.gz"), id=ACCESSIONS), # unplaced overhangs BLASTed against the IS/Tn databases
+		[overhang_table(id) for id in ACCESSIONS], # every overhang, one table per sample
+		expand(os.path.join(CLUSTER_DIR, "{id}.parquet"), id=ACCESSIONS), # clustered reads, incl. recruited ambiguous-MAPQ reads
+		expand(os.path.join(CLUSTER_DIR, "{id}.stats.parquet"), id=ACCESSIONS), # per-group / per-cluster / unassigned counts
+		expand(os.path.join(GENE_DISRUPTION_DIR, "{id}.parquet"), id=ACCESSIONS), # clusters placed in the masked ref genomes, gene disruption + left/right pairing
+		expand(os.path.join(NESTED_DIR, "{id}.parquet"), id=ACCESSIONS), # unplaced overhangs BLASTed against the IS/Tn databases
 		os.path.join(NESTED_SUMMARY_DIR, "host_target_summary.tsv") # nested-insertion candidates across all samples
 
 # Reads come either from the samples table (your own fastqs, copied in
@@ -572,25 +599,22 @@ rule remove_fastqs:
 		"""
 
 
-# clip_overhangs + clustering are merged into one rule so per-IS-element
-# intermediates never touch /n/scratch's inode quota: everything lives in the
-# job's local $TMPDIR, and only the small manifests/reads.tsv plus one
-# tar.gz per stage get persisted to scratch.
+# Clip the overhangs out of the bam: overhangs.py writes one FASTA per (IS
+# element, bucket) into the job's local $TMPDIR, and overhang_table.py folds
+# them into the one per-sample table that is kept. overhangs.py's intermediate
+# bams (coverage_filtered/filtered) are not kept -- they are reproducible from
+# the bam, and every read in filtered.bam is in the table as its overhang(s).
 if not EXISTING_OVERHANGS:
-	rule clip_and_cluster:
+	rule clip_overhangs:
 		group: "overhangs"
 		input:
 			bam=os.path.join(BAM_DIR, "{id}.bam"),
 			overhang_script=os.path.join(SCRIPT_DIR, "scripts", "overhangs.py"),
-			cluster_script=os.path.join(SCRIPT_DIR, "scripts", "cluster_overhangs_edlib.py")
+			table_script=os.path.join(SCRIPT_DIR, "scripts", "overhang_table.py")
 		output:
-			overhang_manifest=os.path.join(OVERHANG_DIR, "{id}", "{id}.manifest.tsv"),
-			overhang_archive=os.path.join(OVERHANG_DIR, "{id}.tar.gz"),
-			cluster_manifest=os.path.join(CLUSTER_DIR, "{id}", "{id}.cluster_manifest.tsv"),
-			reads_tsv=os.path.join(CLUSTER_DIR, "{id}", "{id}.reads.tsv"),
-			cluster_archive=os.path.join(CLUSTER_DIR, "{id}.tar.gz")
+			os.path.join(OVERHANG_DIR, "{id}.parquet")
 		log:
-			"logs/clip_and_cluster/{id}.log"
+			"logs/clip_overhangs/{id}.log"
 		resources:
 			runtime="15m",
 			mem="500M"
@@ -599,138 +623,114 @@ if not EXISTING_OVERHANGS:
 			set -euo pipefail
 			exec > {log} 2>&1
 
-			WORK={resources.tmpdir}/clip_and_cluster.{wildcards.id}.$$
-			OVERHANG_WORK="$WORK/overhangs"
-			CLUSTER_WORK="$WORK/clusters"
-			mkdir -p "$OVERHANG_WORK" "$CLUSTER_WORK"
+			WORK={resources.tmpdir}/clip_overhangs.{wildcards.id}.$$
+			mkdir -p "$WORK"
 			trap 'rm -rf "$WORK"' EXIT
 
-			# stage 1: clip overhangs from the bam (needs pysam/samtools -- minibwa env)
+			# needs pysam/samtools -- minibwa env
 			{PYTHON_PYSAM} {input.overhang_script} \
-				{input.bam} "$OVERHANG_WORK" --sample_id {wildcards.id} --skip_is_hit_filter \
+				{input.bam} "$WORK" --sample_id {wildcards.id} --skip_is_hit_filter \
 				--min_is_coverage_depth {MIN_ELEMENT_COVERAGE_DEPTH} \
 				--min_is_coverage_fraction {MIN_ELEMENT_COVERAGE_FRACTION} \
 				--min_mapq {MIN_MAPQ} --min_pident {MIN_PIDENT} \
 				--min_clip_len {MIN_CLIP_LEN} --boundary_tolerance {BOUNDARY_TOLERANCE}
 
-			# stage 2: cluster each is_element/side pair with a position-anchored edit
-			# distance (edlib SHW/prefix mode) instead of CD-HIT's percent-identity +
-			# coverage-threshold approach -- see cluster_overhangs_edlib.py's module
-			# docstring for the anchoring/algorithm rationale. One script call replaces
-			# both the old cd-hit-est loop and the old combine_cdhit_clusters.py step.
-			#
-			# TODO(infra): `edlib` (pip install edlib, pure C++ ext, no Rust toolchain)
-			# is not yet installed in the bakta env -- add it there before this rule
-			# will run (bakta already has pandas, needed here too, so reusing it avoids
-			# a new env). Set python: pandas in config/config.yaml if a different env is used.
-			{PYTHON_PANDAS} {input.cluster_script} \
-				"$OVERHANG_WORK/{wildcards.id}.manifest.tsv" \
-				--sample_id {wildcards.id} \
-				--output_dir "$CLUSTER_WORK" \
-				--max_edit_frac {MAX_EDIT_FRAC} --merge_edit_frac {MERGE_EDIT_FRAC} \
-				--min_cluster_size {MIN_CLUSTER_SIZE}
-
-			# persist only the small, useful results. cluster_overhangs_edlib.py's
-			# manifest (is_element/side/n_in/n_clusters) carries no tmpdir-relative
-			# paths, so the sed below is a no-op pass-through today -- kept so this
-			# still self-documents/rewrites correctly if a future manifest column ever
-			# does reference $CLUSTER_WORK-relative paths again.
-			mkdir -p "{OVERHANG_DIR}/{wildcards.id}" "{CLUSTER_DIR}/{wildcards.id}"
-			cp "$OVERHANG_WORK/{wildcards.id}.manifest.tsv" {output.overhang_manifest}
-			sed "s|$CLUSTER_WORK/|{CLUSTER_DIR}/{wildcards.id}/|g" \
-				"$CLUSTER_WORK/{wildcards.id}.cluster_manifest.tsv" > {output.cluster_manifest}
-			cp "$CLUSTER_WORK/{wildcards.id}.reads.tsv" {output.reads_tsv}
-
-			# archive the raw intermediates -- built once, verified, then moved into place
-			tar -C "$OVERHANG_WORK" -czf {output.overhang_archive}.tmp .
-			tar -tzf {output.overhang_archive}.tmp > /dev/null
-			mv {output.overhang_archive}.tmp {output.overhang_archive}
-
-			tar -C "$CLUSTER_WORK" -czf {output.cluster_archive}.tmp .
-			tar -tzf {output.cluster_archive}.tmp > /dev/null
-			mv {output.cluster_archive}.tmp {output.cluster_archive}
+			mkdir -p {OVERHANG_DIR}
+			{PYTHON_PANDAS} {input.table_script} \
+				--overhang_dir "$WORK" --sample_id {wildcards.id} --output {output}
 			"""
 else:
-	# Clustering half of clip_and_cluster, run on an existing overhang archive
-	# (config: existing_overhangs). Same outputs, so everything downstream is
-	# unchanged. The archive is only read: it is unpacked into the job's
-	# $TMPDIR and left where it is.
-	rule cluster_existing_overhangs:
+	# An older run's overhang archive (overhangs/{id}.tar.gz: manifest + one
+	# FASTA per IS element and bucket) converted to an overhangs table. The
+	# archive is only read: it is unpacked into the job's $TMPDIR and left
+	# where it is. Samples whose existing_overhangs entry is already a
+	# {id}.parquet table are used directly and never reach this rule.
+	rule import_overhangs:
 		group: "overhangs"
 		input:
-			overhang_archive=OVERHANG_ARCHIVE,
-			cluster_script=os.path.join(SCRIPT_DIR, "scripts", "cluster_overhangs_edlib.py")
+			archive=os.path.join(EXISTING_OVERHANGS or "", "{id}.tar.gz"),
+			table_script=os.path.join(SCRIPT_DIR, "scripts", "overhang_table.py")
 		output:
-			cluster_manifest=os.path.join(CLUSTER_DIR, "{id}", "{id}.cluster_manifest.tsv"),
-			reads_tsv=os.path.join(CLUSTER_DIR, "{id}", "{id}.reads.tsv"),
-			cluster_archive=os.path.join(CLUSTER_DIR, "{id}.tar.gz")
+			os.path.join(OVERHANG_DIR, "{id}.parquet")
 		log:
-			"logs/cluster_existing_overhangs/{id}.log"
+			"logs/import_overhangs/{id}.log"
 		resources:
-			runtime="15m",
+			runtime="5m",
 			mem="500M"
 		shell:
 			"""
 			set -euo pipefail
 			exec > {log} 2>&1
 
-			WORK={resources.tmpdir}/cluster_existing_overhangs.{wildcards.id}.$$
-			OVERHANG_WORK="$WORK/overhangs"
-			CLUSTER_WORK="$WORK/clusters"
-			mkdir -p "$OVERHANG_WORK" "$CLUSTER_WORK"
+			WORK={resources.tmpdir}/import_overhangs.{wildcards.id}.$$
+			mkdir -p "$WORK"
 			trap 'rm -rf "$WORK"' EXIT
 
-			tar -xzf {input.overhang_archive} -C "$OVERHANG_WORK"
+			# the FASTAs and manifest only; the archived intermediate bams are not needed
+			tar -xzf {input.archive} -C "$WORK" --wildcards '*.manifest.tsv' '*.overhangs.fasta'
 
-			# the manifest's fasta_path column points at the $TMPDIR of the job
-			# that wrote the archive, long gone -- repoint it at the unpacked copies
-			awk -F '\\t' -v OFS='\\t' -v dir="$OVERHANG_WORK" '
-				NR == 1 {{ for (i = 1; i <= NF; i++) if ($i == "fasta_path") col = i
-				          if (!col) {{ print "no fasta_path column in manifest" > "/dev/stderr"; exit 1 }}
-				          print; next }}
-				$col != "" {{ n = split($col, parts, "/"); $col = dir "/" parts[n] }}
-				{{ print }}
-			' "$OVERHANG_WORK/{wildcards.id}.manifest.tsv" > "$WORK/manifest.tsv"
-
-			{PYTHON_PANDAS} {input.cluster_script} \
-				"$WORK/manifest.tsv" \
-				--sample_id {wildcards.id} \
-				--output_dir "$CLUSTER_WORK" \
-				--max_edit_frac {MAX_EDIT_FRAC} --merge_edit_frac {MERGE_EDIT_FRAC} \
-				--min_cluster_size {MIN_CLUSTER_SIZE}
-
-			mkdir -p "{CLUSTER_DIR}/{wildcards.id}"
-			cp "$CLUSTER_WORK/{wildcards.id}.cluster_manifest.tsv" {output.cluster_manifest}
-			cp "$CLUSTER_WORK/{wildcards.id}.reads.tsv" {output.reads_tsv}
-
-			tar -C "$CLUSTER_WORK" -czf {output.cluster_archive}.tmp .
-			tar -tzf {output.cluster_archive}.tmp > /dev/null
-			mv {output.cluster_archive}.tmp {output.cluster_archive}
+			mkdir -p {OVERHANG_DIR}
+			{PYTHON_PANDAS} {input.table_script} \
+				--overhang_dir "$WORK" --sample_id {wildcards.id} --output {output}
 			"""
 
 
-# Recruit the ambiguous-MAPQ overhangs into the clusters built above.
-# clip_and_cluster only clusters the confident left/right buckets; overhangs.py
-# stage 3 holds the low-MAPQ (ZA=1) overhangs back in a per-IS "__ambiguous"
-# FASTA because their left/right call is the unreliable part. Now that
-# representatives exist, each one is re-aligned against the representatives of
-# its IS element (both sides, with reverse-complement handling) and joins the
-# best match -- see scripts/recruit_ambiguous_overhangs.py's module docstring.
+# Cluster each is_element/side pair of overhangs with a position-anchored edit
+# distance (edlib SHW/prefix mode) instead of CD-HIT's percent-identity +
+# coverage-threshold approach -- see cluster_overhangs_edlib.py's module
+# docstring for the anchoring/algorithm rationale. Both outputs are temp():
+# recruit_ambiguous writes the kept versions.
+rule cluster_overhangs:
+	group: "overhangs"
+	input:
+		overhangs=lambda wc: overhang_table(wc.id),
+		script=os.path.join(SCRIPT_DIR, "scripts", "cluster_overhangs_edlib.py")
+	output:
+		reads=temp(os.path.join(CLUSTER_DIR, "{id}.unrecruited.parquet")),
+		groups=temp(os.path.join(CLUSTER_DIR, "{id}.groups.parquet"))
+	log:
+		"logs/cluster_overhangs/{id}.log"
+	resources:
+		runtime="15m",
+		mem="500M"
+	shell:
+		"""
+		set -euo pipefail
+		exec > {log} 2>&1
+
+		mkdir -p {CLUSTER_DIR}
+		{PYTHON_PANDAS} {input.script} {input.overhangs} \
+			--sample_id {wildcards.id} \
+			--reads {output.reads} --groups {output.groups} \
+			--max_edit_frac {MAX_EDIT_FRAC} --merge_edit_frac {MERGE_EDIT_FRAC} \
+			--min_cluster_size {MIN_CLUSTER_SIZE} {LOWQ_ARGS} {CORE_ARGS}
+		"""
+
+
+# Recruit the held-back overhangs into the clusters built above.
+# cluster_overhangs only clusters the confident left/right buckets; overhangs.py
+# holds the low-MAPQ (ZA=1) overhangs back in an "ambiguous" bucket because
+# their left/right call is the unreliable part. cluster_overhangs also holds
+# back low-quality overhangs (adapter read-through / poly-G tails), which are
+# recruited by their clean junction-proximal part only. Now that representatives exist,
+# each one is re-aligned against the representatives of its IS element (both
+# sides, with reverse-complement handling) and joins the best match -- see
+# scripts/recruit_ambiguous_overhangs.py's module docstring.
 #
-# The output reads.tsv keeps that filename on purpose: blast_clusters_to_ref
-# globs "*.reads.tsv" and already derives n_seqs by counting rows per cluster,
-# so pointing it at RECRUITED_DIR is all that is needed for the corrected
-# cluster coverage to reach the final per-IS tables (and, through n_seqs, the
-# coverage_fraction column).
+# The output reads table is cluster_overhangs' with the recruited reads
+# appended (recruited=True), so blast_clusters_to_ref's n_seqs -- and through
+# it the coverage_fraction column -- counts them. The stats table holds
+# cluster_overhangs' per-group counts plus per-cluster and unassigned counts.
 rule recruit_ambiguous:
 	group: "overhangs"
 	input:
-		reads_tsv=os.path.join(CLUSTER_DIR, "{id}", "{id}.reads.tsv"),
-		overhang_archive=OVERHANG_ARCHIVE,
+		reads=os.path.join(CLUSTER_DIR, "{id}.unrecruited.parquet"),
+		groups=os.path.join(CLUSTER_DIR, "{id}.groups.parquet"),
+		overhangs=lambda wc: overhang_table(wc.id),
 		script=os.path.join(SCRIPT_DIR, "scripts", "recruit_ambiguous_overhangs.py")
 	output:
-		reads_tsv=os.path.join(RECRUITED_DIR, "{id}", "{id}.reads.tsv"),
-		coverage=os.path.join(RECRUITED_DIR, "{id}", "{id}.cluster_coverage.tsv")
+		reads=os.path.join(CLUSTER_DIR, "{id}.parquet"),
+		stats=os.path.join(CLUSTER_DIR, "{id}.stats.parquet")
 	log:
 		"logs/recruit_ambiguous/{id}.log"
 	resources:
@@ -741,26 +741,15 @@ rule recruit_ambiguous:
 		set -euo pipefail
 		exec > {log} 2>&1
 
-		WORK={resources.tmpdir}/recruit_ambiguous.{wildcards.id}.$$
-		mkdir -p "$WORK"
-		trap 'rm -rf "$WORK"' EXIT
-
-		# the ambiguous FASTAs only exist inside the overhang archive. NOTE the
-		# script globs this directory rather than reading fasta_path out of
-		# {wildcards.id}.manifest.tsv: clip_and_cluster copies that manifest
-		# verbatim from its own $TMPDIR (only the CLUSTER manifest gets
-		# sed-rewritten), so its paths point at a directory that is long gone.
-		tar -xzf {input.overhang_archive} -C "$WORK"
-
-		# an archive with no __ambiguous files is fine and expected for any data
-		# produced before overhangs.py grew the ZA tag -- the script then just
-		# passes the clustered reads through with recruited=0.
+		# a sample whose overhangs predate overhangs.py's ZA tag has no ambiguous
+		# bucket -- the script then just passes the clustered reads through
 		{PYTHON_PANDAS} {input.script} \
-			--reads_tsv {input.reads_tsv} \
-			--overhang_dir "$WORK" \
+			--reads {input.reads} --groups {input.groups} \
+			--overhangs {input.overhangs} \
 			--sample_id {wildcards.id} \
-			--output_dir {RECRUITED_DIR}/{wildcards.id} \
-			--recruit_edit_frac {RECRUIT_EDIT_FRAC}
+			--output_reads {output.reads} --output_stats {output.stats} \
+			--recruit_edit_frac {RECRUIT_EDIT_FRAC} \
+			--min_clean_len {LOWQ_MIN_CLEAN_LEN} {LOWQ_ARGS} {CORE_ARGS}
 		"""
 
 
@@ -768,13 +757,13 @@ rule recruit_ambiguous:
 # ref-genome BLAST db (BLASTDB/GBFF_SUFFIX above) and classifies whether each
 # cluster's IS-insertion junction disrupted a gene (see
 # scripts/blast_clusters_to_ref.py's module docstring for the full
-# classification logic).
+# classification logic). temp(): add_pairing_column writes the kept copy.
 rule blast_clusters_to_ref:
 	group: "gene_disruption"
 	input:
-		# reads from RECRUITED_DIR, not CLUSTER_DIR, so the n_seqs this script
-		# computes includes the recruited ambiguous-MAPQ reads
-		reads_tsv=os.path.join(RECRUITED_DIR, "{id}", "{id}.reads.tsv"),
+		# the recruited table, so the n_seqs this script computes includes the
+		# recruited ambiguous-MAPQ reads
+		reads=os.path.join(CLUSTER_DIR, "{id}.parquet"),
 		script=os.path.join(SCRIPT_DIR, "scripts", "blast_clusters_to_ref.py"),
 		blastdb_file=BLASTDB + ".nsq",
 		# no fastqs to count in a from-overhangs run (existing_overhangs), so
@@ -787,7 +776,7 @@ rule blast_clusters_to_ref:
 		read_stats_arg=lambda wc, input: f"--read_stats {input.read_stats}" if input.read_stats else "",
 		genome_sizes_arg=lambda wc, input: f"--genome_sizes {input.genome_sizes}" if input.genome_sizes else ""
 	output:
-		os.path.join(GENE_DISRUPTION_DIR, "{id}.zip")
+		temp(os.path.join(GENE_DISRUPTION_DIR, "{id}.unpaired.parquet"))
 	log:
 		"logs/blast_clusters_to_ref/{id}.log"
 	resources:
@@ -808,40 +797,32 @@ rule blast_clusters_to_ref:
 		mkdir -p "$TMP_DIR"
 		trap 'rm -rf "$TMP_DIR"' EXIT
 
+		# a sample with no clusters at all (every element/side under
+		# min_cluster_size) gets an empty table, read as "no insertions"
 		{PYTHON_PANDAS} {input.script} \
-			--cluster_dirs {RECRUITED_DIR}/{wildcards.id} \
+			--reads {input.reads} \
 			--blastdb {BLASTDB} \
 			--ref_genomes_dir {REF_GENOMES_DIR} \
 			--accessions {REF_ACCESSIONS_STR} \
-			--gbff_suffix {GBFF_SUFFIX} \
-			--output_dir {GENE_DISRUPTION_DIR} \
+			--gbff_suffix {GBFF_SUFFIX} {OWN_ASSEMBLY_ARG} \
+			--output {output} \
 			--tmp_dir "$TMP_DIR" \
 			--threads {threads} \
 			{params.read_stats_arg} \
 			{params.genome_sizes_arg} \
 			--max_pair_gap {MAX_PAIR_GAP}
-
-		# a sample with no clusters at all (every element/side under
-		# min_cluster_size) gets no zip from the script -- write an empty one so
-		# it reads as "no insertions" instead of failing the job (and, grouped,
-		# every other sample submitted with it). add_pairing_column passes an
-		# empty zip through as an empty zip.
-		if [ ! -f {output} ]; then
-			{PYTHON_PANDAS} -c "import zipfile, sys; zipfile.ZipFile(sys.argv[1], 'w').close()" {output}
-			echo "no clusters -- wrote empty {output}"
-		fi
 		"""
 
 
-# Adds a "pairing" column to every IS-element TSV inside a blast_clusters_to_ref
-# zip, matching up left/right overhang clusters that land at the same
-# insertion junction (see pairing/add_pairing_column.py's module docstring).
+# Fills the pairing columns of the hits table, matching up left/right overhang
+# clusters that land at the same insertion junction (see
+# pairing/add_pairing_column.py's module docstring).
 rule add_pairing_column:
 	input:
-		zip=os.path.join(GENE_DISRUPTION_DIR, "{id}.zip"),
+		hits=os.path.join(GENE_DISRUPTION_DIR, "{id}.unpaired.parquet"),
 		script=os.path.join(SCRIPT_DIR, "pairing", "add_pairing_column.py")
 	output:
-		os.path.join(PAIRED_DIR, "{id}.zip")
+		os.path.join(GENE_DISRUPTION_DIR, "{id}.parquet")
 	log:
 		"logs/add_pairing_column/{id}.log"
 	resources:
@@ -852,7 +833,7 @@ rule add_pairing_column:
 		set -euo pipefail
 		exec > {log} 2>&1
 
-		{PYTHON_PYSAM} {input.script} --zip {input.zip} --out-dir {PAIRED_DIR} --max-gap {MAX_PAIR_GAP}
+		{PYTHON_PANDAS} {input.script} --input {input.hits} --output {output} --max-gap {MAX_PAIR_GAP}
 		"""
 
 
@@ -891,12 +872,12 @@ rule nested_is_db:
 rule nested_is:
 	group: "nested_is"
 	input:
-		zip=os.path.join(PAIRED_DIR, "{id}.zip"),
+		hits=os.path.join(GENE_DISRUPTION_DIR, "{id}.parquet"),
 		blastdb=NESTED_BLASTDB + ".nsq",
 		references=REFERENCES_TSV,
 		script=os.path.join(SCRIPT_DIR, "scripts", "nested_is.py")
 	output:
-		os.path.join(NESTED_DIR, "{id}.tsv.gz")
+		os.path.join(NESTED_DIR, "{id}.parquet")
 	log:
 		"logs/nested_is/{id}.log"
 	resources:
@@ -909,7 +890,7 @@ rule nested_is:
 		exec > {log} 2>&1
 
 		{PYTHON_PANDAS} {input.script} \
-			--zips {input.zip} \
+			--tables {input.hits} \
 			--blastdb {NESTED_BLASTDB} \
 			--references {input.references} \
 			--output {output} \
@@ -928,7 +909,7 @@ rule nested_is:
 # paths go through a list file because ~150k of them overflow a command line.
 rule summarize_nested_is:
 	input:
-		tables=expand(os.path.join(NESTED_DIR, "{id}.tsv.gz"), id=ACCESSIONS),
+		tables=expand(os.path.join(NESTED_DIR, "{id}.parquet"), id=ACCESSIONS),
 		script=os.path.join(SCRIPT_DIR, "scripts", "summarize_nested_is.py")
 	output:
 		classes=os.path.join(NESTED_SUMMARY_DIR, "class_summary.tsv"),

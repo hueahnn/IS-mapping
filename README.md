@@ -21,11 +21,35 @@ snakemake --profile slurmprofile --rerun-incomplete --use-conda --executor slurm
 
 `Snakefile` chains together: `index_database` + `reference_table` (once per database)
 → `prefetch` → `fasterq` → `bwa_isfinder` → `remove_fastqs`
-→ `clip_and_cluster` (overhang extraction + position-anchored edit-distance clustering,
-see `scripts/cluster_overhangs_edlib.py`) → `blast_clusters_to_ref`
+→ `clip_overhangs` (overhang extraction) → `cluster_overhangs` (position-anchored
+edit-distance clustering, see `scripts/cluster_overhangs_edlib.py`) → `recruit_ambiguous`
+(low-MAPQ and adapter/poly-G overhangs joined to existing clusters) → `blast_clusters_to_ref`
 (gene-disruption classification) → `add_pairing_column` (left/right junction pairing)
 → `nested_is` + `summarize_nested_is` (IS elements inserted inside other elements, see
 [Nested IS insertions](#nested-is-insertions)).
+
+### Outputs
+
+Every per-sample result is a Parquet table under `output_dir`, one file per sample per
+table, with IS element and side as columns rather than separate files. Every sample's
+file has the same columns and types (defined in
+[`scripts/table_io.py`](scripts/table_io.py)), so any of them can be read across samples
+as one table, e.g. `duckdb.sql("select * from 'gene_disruption/*.parquet'")` or
+`pd.read_parquet` on a list of files.
+
+| file | one row per |
+|---|---|
+| `overhangs/{id}.parquet` | overhang (the clipped flank of one IS-boundary read): `is_element`, `database`, `bucket` (left / right / ambiguous, the last for MAPQ < `min_mapq`), read position, strand, identity, MAPQ, sequence |
+| `clusters/{id}.parquet` | clustered read: its `(is_element, side, cluster_id)`, the cluster's representative, and for recruited reads `recruited`, `called_side`, `recruit_norm_dist`, `recruit_mapq`, `held_reason` (`ambiguous_mapq` and/or `low_quality`) |
+| `clusters/{id}.stats.parquet` | `row_type` `group` (overhangs in → clusters out per is_element/side), `cluster` (core + recruited reads), or `unassigned` (held-back reads not recruited, by `<held_reason>:<reason>`) |
+| `gene_disruption/{id}.parquet` | cluster × reference-genome hit × gene struck, with the pairing columns (no_hit clusters get one row) |
+| `nested_is/{id}.parquet` | no_hit cluster, classified against the IS/Tn databases |
+
+Also per sample: `bam-files/{id}.bam`, `read_stats/{id}.tsv`, and the
+`fastq-files/`/`removed/` layout markers. Intermediate tables (clusters before
+recruitment, hits before pairing) are Snakemake `temp()` files, deleted once the next
+step has run. The Python interpreter set as `python: pandas` in `config.yaml` needs
+`pyarrow` for these tables.
 
 ### Configuration
 
@@ -46,7 +70,7 @@ Set **one** of these three in `config.yaml`:
 |---|---|---|
 | `accessions:` | SRA runs, downloaded automatically | a text file with one run accession per line (e.g. `SRR8275060`) |
 | `samples:` | your own sequencing reads | a tab-separated table with columns `sample`, `fastq_1` and `fastq_2` (leave `fastq_2` empty for single-end). See [`config/samples.example.tsv`](config/samples.example.tsv). |
-| `existing_overhangs:` | rerunning from clustering onward on a finished run | a folder of `{sample}.tar.gz` overhang archives from an earlier run. Nothing is downloaded or aligned, and the archives are only read. |
+| `existing_overhangs:` | rerunning from clustering onward on a finished run | a folder of `{sample}.parquet` overhang tables from an earlier run (or `{sample}.tar.gz` overhang archives from runs before the tables, which `import_overhangs` converts). Nothing is downloaded or aligned, and those files are only read. |
 
 If more than one is set, `existing_overhangs` wins over `samples`, which wins over
 `accessions`. Leave the ones you aren't using as `""`.
@@ -100,7 +124,7 @@ names, or thresholds that aren't numbers.
 
 To separate evidence by database (e.g. IS vs Tn):
 - **reads**: `samtools view -r Tn sample.bam`
-- **overhangs**: the `database` column of `overhangs/{id}/{id}.manifest.tsv`
+- **overhangs**: the `database` column of `overhangs/{id}.parquet`
 - **clusters / gene-disruption tables**: join `is_element` onto `references.tsv`
 
 Everything else in the repo is analysis run on top of that pipeline's output — pooling
@@ -128,7 +152,7 @@ base of a `right` one. So the insertion point inside Y is BLAST's `send` (left) 
   `makeblastdb`. The nested search then always uses the databases the reads were
   aligned to.
 - `nested_is` (per sample, `scripts/nested_is.py`): reads the sample's
-  `gene_disruption_paired/{id}.zip` and keeps the `no_hit` rows.
+  `gene_disruption/{id}.parquet` and keeps the `no_hit` rows.
   - It drops `rep_seq`s under `min_len` and BLASTs each *exactly* identical sequence
     once. Near-identical sequences stay separate, and nothing is merged at the cluster
     level.
@@ -166,12 +190,12 @@ may stop short of the real element, so its flank runs on into a related element.
 Check these, and close relatives such as ISEc83/ISEc84 vs ISEc8, by hand.
 
 **Outputs** (under `output_dir`):
-- `nested_is/{id}.tsv.gz`: one row per no_hit cluster, with the class and the
+- `nested_is/{id}.parquet`: one row per no_hit cluster, with the class and the
   target (`target`, `target_db`, `target_len`). It also has the junction position
   inside the target (`junction_pos`, `dist_to_target_end`), `sstrand` and
   `paired_in_target`. Alignment stats are `pident`, `aln_len`, `qcov`, `bitscore`,
   `evalue`, plus `n_tied`/`tied_targets` for equal-bitscore hits.
-  Header only if the sample has no no_hit clusters.
+  No rows if the sample has no no_hit clusters.
 - `nested_is_summary/class_summary.tsv`: clusters and samples per class.
 - `nested_is_summary/host_target_summary.tsv`: one row per (host, target, class) for
   `internal`/`terminal` clusters, with `n_samples`, `n_samples_paired` and
@@ -181,14 +205,15 @@ Check these, and close relatives such as ISEc83/ISEc84 vs ISEc8, by hand.
 
 **Running it outside the pipeline.** Use this for a finished run whose intermediates
 were archived, where Snakemake would want to rebuild everything upstream.
-`nested_is.py --zip_dir` reads every zip in a folder and BLASTs all samples at once,
-deduplicating sequences across samples:
+`nested_is.py --table_dir` reads every `{sample}.parquet` table in a folder (or, for
+runs before the tables, every `gene_disruption_paired/{sample}.zip`) and BLASTs all
+samples at once, deduplicating sequences across samples:
 
 ```
-python scripts/nested_is.py --zip_dir <output_dir>/gene_disruption_paired \
+python scripts/nested_is.py --table_dir <output_dir>/gene_disruption \
     --blastdb <index_dir>/nested_is/IS_Tn --references <index_dir>/references.tsv \
-    --output nested_is.clusters.tsv.gz --threads 4
-python scripts/summarize_nested_is.py --tables nested_is.clusters.tsv.gz --output_dir .
+    --output nested_is.clusters.parquet --threads 4
+python scripts/summarize_nested_is.py --tables nested_is.clusters.parquet --output_dir .
 ```
 
 Use the `bakta` env's Python (pandas). On ecoli_summer (148,743 samples, 7.3M no_hit
@@ -205,9 +230,11 @@ Scripts invoked by the Snakefile, plus downstream analysis run standalone.
 
 | file | purpose |
 |---|---|
-| `overhangs.py` | 4-stage filter (coverage → per-read quality → per-IS-element hit count → FASTA extraction) that pulls soft-clipped overhang reads out of a BAM. Used by the `clip_and_cluster` rule. |
-| `cluster_overhangs_edlib.py` | Clusters one sample's overhangs per (is_element, side) using a position-anchored edit distance (edlib SHW/prefix mode) instead of CD-HIT, writing `reads.tsv` directly. Used by `clip_and_cluster`. |
-| `combine_cdhit_clusters.py` | Merges one sample's cd-hit cluster + representative-sequence output into a single `reads.tsv`, dropping singleton clusters. No longer used by `clip_and_cluster` (superseded by `cluster_overhangs_edlib.py`); kept for the still-CD-HIT-based `cluster_and_align_by_is.py`. |
+| `table_io.py` | Column names and types of every per-sample Parquet table, and the reader/writer the pipeline scripts share. |
+| `overhangs.py` | 4-stage filter (coverage → per-read quality → per-IS-element hit count → FASTA extraction) that pulls soft-clipped overhang reads out of a BAM. Used by the `clip_overhangs` rule. |
+| `overhang_table.py` | Folds `overhangs.py`'s manifest + per-IS FASTAs into the sample's `overhangs/{id}.parquet` table. Used by `clip_overhangs`, and by `import_overhangs` on older runs' `.tar.gz` archives. |
+| `cluster_overhangs_edlib.py` | Clusters one sample's overhangs per (is_element, side) using a position-anchored edit distance (edlib SHW/prefix mode) instead of CD-HIT. Used by `cluster_overhangs`. |
+| `combine_cdhit_clusters.py` | Merges one sample's cd-hit cluster + representative-sequence output into a single `reads.tsv`, dropping singleton clusters. No longer used by the pipeline (superseded by `cluster_overhangs_edlib.py`); kept for the still-CD-HIT-based `cluster_and_align_by_is.py`. |
 | `blast_clusters_to_ref.py` | BLASTs cluster representatives against the masked reference genomes and classifies gene disruption at the insertion junction. Used by the `blast_clusters_to_ref` rule. |
 | `masking.py` | Builds the masked reference genomes: BLASTs each *E. coli* reference against ISfinder and excises matching regions from both FASTA and GBFF. |
 | `cluster_global_reps.py` | Pools every accession's cluster representatives (by side, across all IS elements) and re-clusters at the global level. |
@@ -223,8 +250,8 @@ Scripts invoked by the Snakefile, plus downstream analysis run standalone.
 ### `pairing/`
 | file | purpose |
 |---|---|
-| `add_pairing_column.py` | Adds a `pairing` column to gene-disruption TSVs, matching left/right overhang clusters that land at the same insertion junction within a max gap. |
-| `run_pairing.sbatch` | SLURM array job running `add_pairing_column.py` over chunked zip lists. |
+| `add_pairing_column.py` | Fills the pairing columns of a sample's gene-disruption table, matching left/right overhang clusters that land at the same insertion junction within a max gap. Used by the `add_pairing_column` rule. |
+| `run_pairing.sbatch` | SLURM array job running `add_pairing_column.py` over chunked zip lists. For runs from before the Parquet tables only: it uses the zip interface `add_pairing_column.py` had then (`git show 4d80375:pairing/add_pairing_column.py`). |
 
 ### `clustering/`
 | file | purpose |
@@ -323,7 +350,7 @@ the HMS O2 cluster but aren't checked in:
   Worth deciding whether pairing should factor in as a corroborating signal,
   especially for disambiguating low-confidence placements (ties into the MAPQ
   to-do above).
-- **Biological follow-ups to look into:**
+- **Follow-ups to look into:**
   - Megaplate data has a region mediated by transposons that causes a duplication.
   - Cluster size correlates with coverage, which gives info about duplications.
   - Genomic rearrangements: regions close together that look like inversion events.

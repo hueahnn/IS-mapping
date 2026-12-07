@@ -36,21 +36,23 @@
 # positions within --pair_tol bp -- both flanks of one X copy pointing into
 # one site of Y. This is the strongest evidence for a real nested insertion.
 #
-# input: one or more gene_disruption_paired/{sample}.zip files (add_pairing_column
-#   output; --zips) or a folder of them (--zip_dir), the IS/Tn BLAST db and
-#   references.tsv (reference, database, length) from the Snakefile's
-#   reference_table rule.
-# output: one gzipped TSV, one row per no_hit cluster (header only if none).
+# input: one or more gene-disruption hits tables (gene_disruption/{sample}.parquet,
+#   add_pairing_column output; --tables) or a folder of them (--table_dir), the
+#   IS/Tn BLAST db and references.tsv (reference, database, length) from the
+#   Snakefile's reference_table rule. Older runs' gene_disruption_paired/
+#   {sample}.zip archives (one TSV per IS element) are read too.
+# output: one table, one row per no_hit cluster (no rows if none) -- Parquet
+#   (table_io.NESTED) if --output ends in .parquet, else a (gzipped) TSV.
 #   Summarize one or many of these with scripts/summarize_nested_is.py.
 #
 # usage:
 #   per sample (the Snakefile's nested_is rule):
-#     python nested_is.py --zips gene_disruption_paired/SRR123.zip \
+#     python nested_is.py --tables gene_disruption/SRR123.parquet \
 #         --blastdb db_index/nested_is/IS_Tn --references db_index/references.tsv \
-#         --output nested_is/SRR123.tsv.gz
+#         --output nested_is/SRR123.parquet
 #   every sample of an existing run at once (one BLAST, cross-sample dedup):
-#     python nested_is.py --zip_dir /n/scratch/.../gene_disruption_paired ... \
-#         --output nested_is.clusters.tsv.gz --threads 4
+#     python nested_is.py --table_dir /n/scratch/.../gene_disruption ... \
+#         --output nested_is.clusters.parquet --threads 4
 
 import argparse
 import csv
@@ -63,6 +65,8 @@ import zipfile
 
 import numpy as np
 import pandas as pd
+
+from table_io import NESTED, read_table, write_table
 
 BLASTN_BIN = "/home/hua575/miniconda3/envs/blast/bin/blastn"
 
@@ -81,28 +85,42 @@ OUT_COLS = ["sample", "is_element", "side", "cluster_id", "n_seqs", "query_lengt
 
 
 # ---------------------------------------------------------------------------
-# 1. pull the no_hit clusters out of the gene-disruption zips
+# 1. pull the no_hit clusters out of the gene-disruption tables
 # ---------------------------------------------------------------------------
 
-def read_no_hit(zip_paths):
-    rows, n_bad = [], 0
-    for i, path in enumerate(zip_paths):
-        try:
-            with zipfile.ZipFile(path) as zf:
-                for name in zf.namelist():
-                    with zf.open(name) as fh:
-                        for row in csv.DictReader(io.TextIOWrapper(fh), delimiter="\t"):
-                            if row["hit_type"] == "no_hit":
-                                rows.append([row[k] for k in KEEP])
-        except zipfile.BadZipFile:
-            n_bad += 1
-            print(f"bad zip, skipped: {path}", file=sys.stderr)
-        if (i + 1) % 10000 == 0:
-            print(f"  {i + 1}/{len(zip_paths)} zips read, {len(rows)} no_hit clusters",
-                  file=sys.stderr, flush=True)
+def _no_hit_from_zip(path):
+    """An older run's gene_disruption_paired/{sample}.zip: one TSV per IS element."""
+    rows = []
+    with zipfile.ZipFile(path) as zf:
+        for name in zf.namelist():
+            with zf.open(name) as fh:
+                for row in csv.DictReader(io.TextIOWrapper(fh), delimiter="\t"):
+                    if row["hit_type"] == "no_hit":
+                        rows.append([row[k] for k in KEEP])
     df = pd.DataFrame(rows, columns=KEEP)
+    df["cluster_id"] = pd.to_numeric(df.cluster_id)
+    df["n_seqs"] = pd.to_numeric(df.n_seqs)
+    return df
+
+
+def read_no_hit(paths):
+    parts, n_bad = [], 0
+    for i, path in enumerate(paths):
+        if path.endswith(".zip"):
+            try:
+                parts.append(_no_hit_from_zip(path))
+            except zipfile.BadZipFile:
+                n_bad += 1
+                print(f"bad zip, skipped: {path}", file=sys.stderr)
+        else:
+            df = read_table(path, columns=KEEP + ["hit_type"])
+            parts.append(df[df.hit_type == "no_hit"][KEEP])
+        if (i + 1) % 10000 == 0:
+            print(f"  {i + 1}/{len(paths)} tables read", file=sys.stderr, flush=True)
+    parts = [d for d in parts if not d.empty]
+    df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=KEEP)
     df["query_length"] = pd.to_numeric(df.query_length)
-    print(f"{len(zip_paths)} zips ({n_bad} bad), {len(df)} no_hit clusters", file=sys.stderr)
+    print(f"{len(paths)} tables ({n_bad} bad), {len(df)} no_hit clusters", file=sys.stderr)
     return df
 
 
@@ -203,12 +221,15 @@ def main():
     p = argparse.ArgumentParser(description="Classify no_hit overhang clusters against "
                                             "the IS/Tn databases (nested insertions).")
     src = p.add_mutually_exclusive_group(required=True)
-    src.add_argument("--zips", nargs="+", help="gene_disruption_paired/{sample}.zip file(s)")
-    src.add_argument("--zip_dir", help="folder of {sample}.zip files (all are read)")
+    src.add_argument("--tables", nargs="+",
+                     help="gene_disruption/{sample}.parquet table(s) (or older {sample}.zip)")
+    src.add_argument("--table_dir",
+                     help="folder of {sample}.parquet (or older {sample}.zip) files; all are read")
     p.add_argument("--blastdb", required=True, help="IS/Tn BLAST db prefix")
     p.add_argument("--references", required=True,
                    help="references.tsv (reference, database, length)")
-    p.add_argument("--output", required=True, help="per-cluster table (.tsv.gz)")
+    p.add_argument("--output", required=True,
+                   help="per-cluster table: .parquet, or .tsv/.tsv.gz")
     p.add_argument("--blastn", default=BLASTN_BIN)
     p.add_argument("--threads", type=int, default=1)
     p.add_argument("--tmp_dir", default=None)
@@ -224,20 +245,26 @@ def main():
                    help="max bp between left and right junction positions in Y")
     a = p.parse_args()
 
-    zips = a.zips or sorted(os.path.join(a.zip_dir, f) for f in os.listdir(a.zip_dir)
-                            if f.endswith(".zip"))
+    tables = a.tables or sorted(os.path.join(a.table_dir, f) for f in os.listdir(a.table_dir)
+                                if f.endswith((".parquet", ".zip")))
     references = pd.read_csv(a.references, sep="\t")
 
-    clusters = read_no_hit(zips)
+    def write(df):
+        if a.output.endswith(".parquet"):
+            write_table(df, a.output, NESTED)
+        else:
+            df.to_csv(a.output, sep="\t", index=False)
+
+    clusters = read_no_hit(tables)
     if clusters.empty:
         # every cluster was placed in a reference genome (or the sample had
-        # none): header-only table, so the sample reads as "nothing nested"
-        pd.DataFrame(columns=OUT_COLS).to_csv(a.output, sep="\t", index=False)
+        # none): empty table, so the sample reads as "nothing nested"
+        write(pd.DataFrame(columns=OUT_COLS))
         return
-    seqs =clusters.rep_seq[clusters.rep_seq.str.len() >= a.min_len].unique()
+    seqs = clusters.rep_seq[clusters.rep_seq.str.len() >= a.min_len].unique()
     seq_ids, hits = run_blast(seqs, a.blastdb, a.blastn, a.threads, a.tmp_dir)
     df = classify(clusters, seq_ids, hits, references, a)
-    df.to_csv(a.output, sep="\t", index=False)
+    write(df)
 
     counts = df["class"].value_counts()
     print("clusters per class: " + ", ".join(f"{k}={v}" for k, v in counts.items()),

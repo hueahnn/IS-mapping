@@ -22,10 +22,11 @@ samples: ""
 # when `samples` is set.
 accessions: atb/ecoli_atb_sra_accessions.txt
 
-# OR overhangs already extracted by an earlier run: a folder of {sample}.tar.gz
-# overhang archives (the overhangs/{sample}.tar.gz files this pipeline writes).
-# When set, every sample with an archive there is run from clustering onward --
-# no download, alignment or clipping -- and the archives are only read, never
+# OR overhangs already extracted by an earlier run: a folder of {sample}.parquet
+# overhang tables (the overhangs/{sample}.parquet files this pipeline writes),
+# or of {sample}.tar.gz overhang archives from runs that predate the tables.
+# When set, every sample with a table or archive there is run from clustering onward --
+# no download, alignment or clipping -- and those files are only read, never
 # moved. There are no fastqs to count, so read_stats is skipped and the
 # est_coverage/coverage_fraction columns stay empty. Leave empty ("") otherwise.
 existing_overhangs: ""
@@ -66,6 +67,10 @@ reference_genomes:
   # BLAST database built from the same masked genomes (path prefix, no
   # extension).
   blast_db: /home/hua575/baymlab/mapping/ref_genomes/blastdb/ecoli_masked_combined_v2
+  # When a sample's own assembly is one of the accessions above (accession =
+  # sample name, e.g. Brigham-4), place its overhangs on that assembly only.
+  # Samples without their own assembly still use every reference.
+  own_assembly_only: false
 
 # Optional: table of run_accession -> assembled genome length, used to
 # estimate each sample's sequencing depth (coverage_fraction column). Leave
@@ -105,6 +110,27 @@ clustering:
   # Max edit distance for an ambiguous-MAPQ overhang to be recruited into an
   # existing cluster.
   recruit_edit_frac: 0.10
+  # Junction-proximal core: on top of the edit fractions above, the first
+  # core_len bp next to the junction must match within core_max_edits (for
+  # clustering, merging and recruitment alike) -- bases near the junction count
+  # more than the distal tail. The first junction_jitter bp are exempt and the
+  # core may shift by that much, to tolerate the aligner moving the soft-clip
+  # boundary. core_len: 0 turns this off.
+  core:
+    core_len: 20
+    core_max_edits: 1
+    junction_jitter: 6
+  # Overhangs whose reads ran past the DNA fragment into the sequencing adapter
+  # (often followed by a long poly-G run on NextSeq/NovaSeq) are kept out of
+  # clustering. They are cut back to the part before the adapter / run and
+  # only joined to an existing cluster afterwards, like the ambiguous ones.
+  low_quality:
+    # Adapter starts, in read orientation: Nextera/Tn5 mosaic end, TruSeq.
+    adapters: [CTGTCTCTTATACACATCT, AGATCGGAAGAGC]
+    # A G or C run at least this long marks a bad tail (0 disables).
+    homopolymer_len: 10
+    # Cut-back overhangs shorter than this are too short to place, and dropped.
+    min_clean_len: 20
 
 # Max bp between a left and a right overhang for them to count as the two
 # sides of one insertion.
@@ -144,9 +170,10 @@ conda_envs:
 
 # Python interpreters for the pipeline's scripts.
 python:
-  # needs pysam (overhang extraction, pairing)
+  # needs pysam (overhang extraction)
   pysam: /home/hua575/miniconda3/envs/minibwa/bin/python
-  # needs pandas, biopython and edlib (clustering, BLAST classification)
+  # needs pandas, pyarrow, biopython and edlib (clustering, BLAST
+  # classification, and every Parquet output table)
   pandas: /home/hua575/miniconda3/envs/bakta/bin/python
 
 # Folder holding blastn and makeblastdb (nested IS step).

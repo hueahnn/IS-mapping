@@ -6,8 +6,8 @@
 # WHY THESE READS EXIST: IS elements carry terminal inverted repeats, so a read
 # from one IR aligns about equally well to the other and bwa hands it a low MAPQ.
 # overhangs.py stage 1 stamps those reads ZA=1 and stage 3 routes their clipped
-# sequences into a per-IS "__ambiguous" FASTA instead of the "__left"/"__right"
-# one they would otherwise land in. They are real junction reads sidelined by a
+# sequences into an "ambiguous" bucket (the overhangs table's bucket column)
+# instead of the "left"/"right" one they would otherwise land in. They are real junction reads sidelined by a
 # mapping artifact, not noise -- but their side call is exactly the thing that is
 # unreliable, which is why they are held back until representatives exist to test
 # them against.
@@ -46,16 +46,30 @@
 # read is counted by reason in the coverage table, so the drop is visible rather
 # than silent.
 #
+# LOW-QUALITY OVERHANGS: cluster_overhangs_edlib.py also holds back confident-
+# bucket overhangs that carry adapter read-through or a poly-G/C tail (see
+# clean_overhang() there). They are recruited here too, alongside the ambiguous
+# bucket, but by their clean junction-proximal part only: the artifact tail is
+# cut off before comparison, so it can neither cost edits against a real
+# representative nor match another read-through read's identical tail. A clean
+# part shorter than --min_clean_len is too short to place and is left
+# unassigned ("too_short"). Their side call came from a confident MAPQ, so only
+# hypothesis A is tested for them; a read that is both MAPQ-ambiguous and low
+# quality gets both hypotheses on its clean part. Ambiguous-bucket reads are
+# cleaned the same way, so an adapter tail never decides their match either.
+# held_reason records which of the two put each recruited read here, and every
+# unassigned reason is prefixed with it ("low_quality:no_match").
+#
 # Representatives are never recomputed -- a recruited read joins an existing
 # cluster and inherits its (is_element, side, cluster_id) key, so the sequences
 # blast_clusters_to_ref.py queries with are unchanged.
 #
 # usage:
 #   python recruit_ambiguous_overhangs.py \
-#       --reads_tsv clusters/{sample}/{sample}.reads.tsv \
-#       --overhang_dir <dir holding extracted *__ambiguous.overhangs.fasta> \
-#       --sample_id SRR12705059 --output_dir out/ \
-#       --recruit_edit_frac 0.10
+#       --reads SRR12705059.unrecruited.parquet --groups SRR12705059.groups.parquet \
+#       --overhangs overhangs/SRR12705059.parquet --sample_id SRR12705059 \
+#       --output_reads clusters/SRR12705059.parquet \
+#       --output_stats clusters/SRR12705059.stats.parquet --recruit_edit_frac 0.10
 
 import argparse
 from collections import Counter, defaultdict
@@ -64,40 +78,33 @@ from pathlib import Path
 import edlib
 import pandas as pd
 
-# reuse the header/FASTA parsing and the proportional edit budget from the
-# clustering step rather than restating them -- if that script's conventions
-# change, recruitment must follow automatically or the two will silently disagree
-# about what counts as the same cluster.
-from cluster_overhangs_edlib import edit_threshold, parse_header, read_fasta
+# reuse the proportional edit budget from the clustering step rather than
+# restating it -- if that script's conventions change, recruitment must follow
+# automatically or the two will silently disagree about what counts as the same
+# cluster.
+from cluster_overhangs_edlib import (add_core_args, add_low_quality_args, clean_overhang,
+                                     core_matches, edit_threshold, revcomp)
 
-# the reads.tsv schema cluster_overhangs_edlib.py writes, in order
-CORE_COLUMNS = [
-    "sample", "is_element", "side", "read_id", "pos", "strand", "pident",
-    "cluster_id", "representative_read_id", "representative_sequence",
-]
+# (core_len, core_max_edits, junction_jitter) -- see cluster_overhangs_edlib.core_matches;
+# core_len 0 disables the junction-proximal core check
+NO_CORE = (0, 0, 0)
+from table_io import CLUSTER_STATS, READS, READS_CORE, read_table, write_table
 
-# provenance columns this script appends. gather_cluster_reps() in
-# blast_clusters_to_ref.py selects only the columns it names and
-# add_pairing_column.py copies fieldnames through, so extra columns are inert
-# downstream.
-RECRUIT_COLUMNS = ["recruited", "called_side", "recruit_norm_dist", "recruit_mapq"]
+# the core columns are cluster_overhangs_edlib.py's; this script appends the
+# provenance columns. gather_cluster_reps() in blast_clusters_to_ref.py selects
+# only the columns it names, so extra columns are inert downstream.
+CORE_COLUMNS = READS_CORE
+RECRUIT_COLUMNS = ["recruited", "called_side", "recruit_norm_dist", "recruit_mapq",
+                   "held_reason"]
 
 COVERAGE_COLUMNS = [
     "sample", "row_type", "is_element", "side", "cluster_id", "reason",
     "n_core", "n_recruited", "n_total",
 ]
 
-_COMPLEMENT = str.maketrans("ACGTacgt", "TGCAtgca")
-
 # float slop when deciding whether two normalized distances are the same -- these
 # are small-integer ratios, so anything this close is an exact tie in practice
 TIE_EPSILON = 1e-9
-
-
-def revcomp(seq: str) -> str:
-    """Reverse complement. overhangs.py's stage -1 filter guarantees pure ACGT,
-    and str.translate passes anything else through unchanged."""
-    return seq.translate(_COMPLEMENT)[::-1]
 
 
 def cmp_orient(seq: str, side: str) -> str:
@@ -111,7 +118,8 @@ def other_side(side: str) -> str:
     return "right" if side == "left" else "left"
 
 
-def anchored_distance(a: str, b: str, max_edit_frac: float) -> float | None:
+def anchored_distance(a: str, b: str, max_edit_frac: float,
+                      core: tuple = NO_CORE) -> float | None:
     """Length-normalized anchored edit distance between two comparison-orientation
     sequences, or None if they are further apart than max_edit_frac allows.
 
@@ -123,9 +131,15 @@ def anchored_distance(a: str, b: str, max_edit_frac: float) -> float | None:
 
     Normalizing by the query length lets representatives of different lengths
     compete fairly for the same read.
+
+    `core` applies the same junction-proximal core check greedy_cluster() uses
+    (core_matches), so a read cannot be recruited into a cluster it could not
+    have joined during clustering because of a junction-proximal mismatch.
     """
     q, t = (a, b) if len(a) <= len(b) else (b, a)
     if not q:
+        return None
+    if not core_matches(q, t, *core):
         return None
     k = edit_threshold(len(q), max_edit_frac)
     result = edlib.align(q, t, mode="SHW", task="distance", k=k)
@@ -158,24 +172,32 @@ def load_representatives(reads_df: pd.DataFrame) -> dict[str, list[dict]]:
     return reps_by_is
 
 
-def read_ambiguous_overhangs(overhang_dir: Path) -> list[dict]:
-    """Parse every *__ambiguous.overhangs.fasta in overhang_dir.
+def read_held_overhangs(overhangs_path: Path, adapters, homopolymer_len: int) -> list[dict]:
+    """Every overhang cluster_overhangs_edlib.py held back, one dict per overhang:
+    the "ambiguous" bucket plus the low-quality overhangs of the left/right
+    buckets. "seq" is replaced by the clean junction-proximal part (unchanged for
+    most ambiguous reads), "held_reason" says why the read was held, and
+    "flip_ok" whether hypothesis B applies. mapq is null for overhangs extracted
+    before overhangs.py recorded it."""
+    overhangs = read_table(overhangs_path)
+    held = []
+    for rec in overhangs.sort_values("is_element", kind="stable").to_dict("records"):
+        ambiguous = rec["bucket"] == "ambiguous"
+        clean = clean_overhang(rec["seq"], rec["side"], adapters, homopolymer_len)
+        low_quality = clean != rec["seq"]
+        if not (ambiguous or low_quality):
+            continue  # clustered already
+        rec["seq"] = clean
+        rec["low_quality"] = low_quality
+        rec["flip_ok"] = ambiguous
+        rec["held_reason"] = "+".join(r for r, on in (("ambiguous_mapq", ambiguous),
+                                                     ("low_quality", low_quality)) if on)
+        held.append(rec)
+    return held
 
-    Globs the directory rather than reading fasta_path out of the overhang
-    manifest: clip_and_cluster copies that manifest verbatim from the job's
-    $TMPDIR (only the CLUSTER manifest gets sed-rewritten), so its paths point at
-    a directory that no longer exists by the time this runs.
-    """
-    records = []
-    for fasta_path in sorted(overhang_dir.glob("*__ambiguous.overhangs.fasta")):
-        for rec in read_fasta(fasta_path):
-            # parse_header captures mapq as a named group, None on pre-ZA headers
-            rec["mapq"] = rec.get("mapq") or ""
-            records.append(rec)
-    return records
 
-
-def assign_one(record: dict, reps: list[dict], recruit_edit_frac: float):
+def assign_one(record: dict, reps: list[dict], recruit_edit_frac: float,
+               core: tuple = NO_CORE):
     """Best-matching representative for one ambiguous overhang, or (None, reason).
 
     Returns (rep, normalized_distance) on a clean win, or (None, "tie") /
@@ -186,18 +208,18 @@ def assign_one(record: dict, reps: list[dict], recruit_edit_frac: float):
         return None, "bad_side"
 
     # hypothesis A keeps the called side; hypothesis B assumes bwa picked the
-    # wrong IR, which flips both the side and the strand of the overhang
-    cmp_by_side = {
-        called: cmp_orient(seq, called),
-        other_side(called): cmp_orient(revcomp(seq), other_side(called)),
-    }
+    # wrong IR, which flips both the side and the strand of the overhang. Only a
+    # MAPQ-ambiguous read gets B: a confidently mapped one's side is trusted.
+    cmp_by_side = {called: cmp_orient(seq, called)}
+    if record.get("flip_ok", True):
+        cmp_by_side[other_side(called)] = cmp_orient(revcomp(seq), other_side(called))
 
     best_rep, best_dist, tied = None, None, False
     for rep in reps:
         cand = cmp_by_side.get(rep["side"])
         if cand is None:
             continue
-        dist = anchored_distance(cand, rep["cmp_seq"], recruit_edit_frac)
+        dist = anchored_distance(cand, rep["cmp_seq"], recruit_edit_frac, core)
         if dist is None:
             continue
         if best_dist is None or dist < best_dist - TIE_EPSILON:
@@ -213,7 +235,8 @@ def assign_one(record: dict, reps: list[dict], recruit_edit_frac: float):
 
 
 def recruit(reads_df: pd.DataFrame, ambiguous: list[dict], sample_id: str,
-            recruit_edit_frac: float) -> tuple[pd.DataFrame, pd.DataFrame]:
+            recruit_edit_frac: float, min_clean_len: int = 0,
+            core: tuple = NO_CORE) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Returns (augmented reads table, cluster coverage table)."""
     reps_by_is = load_representatives(reads_df)
 
@@ -223,11 +246,15 @@ def recruit(reads_df: pd.DataFrame, ambiguous: list[dict], sample_id: str,
     unassigned_counts: Counter = Counter()
 
     for rec in ambiguous:
-        reps = reps_by_is.get(rec["is_element"], [])
-        rep, outcome = assign_one(rec, reps, recruit_edit_frac)
+        held_reason = rec.get("held_reason", "ambiguous_mapq")
+        if rec.get("low_quality") and len(rec["seq"]) < min_clean_len:
+            rep, outcome = None, "too_short"
+        else:
+            reps = reps_by_is.get(rec["is_element"], [])
+            rep, outcome = assign_one(rec, reps, recruit_edit_frac, core)
 
         if rep is None:
-            unassigned_counts[(rec["is_element"], rec["side"], outcome)] += 1
+            unassigned_counts[(rec["is_element"], rec["side"], f"{held_reason}:{outcome}")] += 1
             continue
 
         # the winning cluster's full (is_element, side, cluster_id) key is what
@@ -238,7 +265,7 @@ def recruit(reads_df: pd.DataFrame, ambiguous: list[dict], sample_id: str,
         # cluster, BLAST a second time, and classify with the wrong junction end.
         # pos/strand below stay as recorded: on a side-flipped recruit they
         # describe the wrong-end alignment, so they are provenance only. Nothing
-        # downstream reads them out of reads.tsv.
+        # downstream reads them out of the reads table.
         recruited_rows.append({
             "sample": sample_id,
             "is_element": rep["is_element"],
@@ -250,19 +277,20 @@ def recruit(reads_df: pd.DataFrame, ambiguous: list[dict], sample_id: str,
             "cluster_id": rep["cluster_id"],
             "representative_read_id": rep["representative_read_id"],
             "representative_sequence": rep["representative_sequence"],
-            "recruited": 1,
+            "recruited": True,
             "called_side": rec["side"],
             "recruit_norm_dist": round(outcome, 6),
             "recruit_mapq": rec["mapq"],
+            "held_reason": held_reason,
         })
         recruited_counts[(rep["is_element"], rep["side"], rep["cluster_id"])] += 1
 
     core = reads_df.copy()
     if core.empty:
         core = pd.DataFrame(columns=CORE_COLUMNS)
-    core["recruited"] = 0
-    for col in ("called_side", "recruit_norm_dist", "recruit_mapq"):
-        core[col] = ""
+    core["recruited"] = False
+    for col in ("called_side", "recruit_norm_dist", "recruit_mapq", "held_reason"):
+        core[col] = None
 
     # concatenating an empty frame is deprecated in pandas (it changes the result
     # dtypes), and "nothing recruited" is the normal case for any sample whose
@@ -304,8 +332,8 @@ def build_coverage(reads_df: pd.DataFrame, recruited_counts: Counter,
         rows.append({
             "sample": sample_id, "row_type": "unassigned",
             "is_element": is_element, "side": called_side,
-            "cluster_id": "", "reason": reason,
-            "n_core": "", "n_recruited": n, "n_total": "",
+            "cluster_id": None, "reason": reason,
+            "n_core": None, "n_recruited": n, "n_total": None,
         })
 
     return pd.DataFrame(rows, columns=COVERAGE_COLUMNS)
@@ -313,48 +341,57 @@ def build_coverage(reads_df: pd.DataFrame, recruited_counts: Counter,
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--reads_tsv", required=True,
-                    help="cluster_overhangs_edlib.py's {sample}.reads.tsv")
-    p.add_argument("--overhang_dir", required=True,
-                    help="directory holding the extracted "
-                         "*__ambiguous.overhangs.fasta files (untar the "
-                         "overhangs/{sample}.tar.gz archive into it)")
+    p.add_argument("--reads", required=True,
+                    help="cluster_overhangs_edlib.py's clustered-reads table")
+    p.add_argument("--groups", required=True,
+                    help="cluster_overhangs_edlib.py's per-(is_element, side) counts; "
+                         "copied into --output_stats as its 'group' rows")
+    p.add_argument("--overhangs", required=True,
+                    help="the sample's overhangs table (its 'ambiguous' bucket is "
+                         "what gets recruited)")
     p.add_argument("--sample_id", required=True)
-    p.add_argument("--output_dir", required=True,
-                    help="where to write {sample}.reads.tsv (augmented) and "
-                         "{sample}.cluster_coverage.tsv")
+    p.add_argument("--output_reads", required=True,
+                    help="clustered-reads table with the recruited reads appended")
+    p.add_argument("--output_stats", required=True,
+                    help="group / cluster / unassigned counts (table_io.CLUSTER_STATS)")
     p.add_argument("--recruit_edit_frac", type=float, default=0.10,
                     help="max allowed edits as a fraction of the shorter (query) "
                          "sequence's length when matching an ambiguous overhang "
                          "to a cluster representative; defaults to the same value "
                          "as cluster_overhangs_edlib.py's primary pass")
+    p.add_argument("--min_clean_len", type=int, default=20,
+                    help="a low-quality overhang whose clean junction-proximal part "
+                         "is shorter than this is left unassigned (too_short)")
+    add_low_quality_args(p)  # must match what cluster_overhangs_edlib.py was given
+    add_core_args(p)  # likewise
     args = p.parse_args()
 
-    output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    reads_df = read_table(args.reads, columns=CORE_COLUMNS)
+    ambiguous = read_held_overhangs(Path(args.overhangs), args.adapters, args.homopolymer_len)
+    n_low = sum(r["low_quality"] for r in ambiguous)
+    print(f"{len(reads_df)} clustered reads in, {len(ambiguous)} held overhangs to recruit "
+          f"({n_low} low quality)")
 
-    reads_df = pd.read_csv(args.reads_tsv, sep="\t", dtype={"pos": str})
-    ambiguous = read_ambiguous_overhangs(Path(args.overhang_dir))
-    print(f"{len(reads_df)} clustered reads in, {len(ambiguous)} ambiguous overhangs to recruit")
+    augmented, coverage = recruit(reads_df, ambiguous, args.sample_id, args.recruit_edit_frac,
+                                  args.min_clean_len,
+                                  (args.core_len, args.core_max_edits, args.junction_jitter))
+    write_table(augmented, args.output_reads, READS)
 
-    augmented, coverage = recruit(reads_df, ambiguous, args.sample_id, args.recruit_edit_frac)
+    groups = read_table(args.groups)
+    parts = [df for df in (groups, coverage) if not df.empty]
+    stats = pd.concat(parts, ignore_index=True) if parts else coverage
+    write_table(stats, args.output_stats, CLUSTER_STATS)
 
-    reads_path = output_dir / f"{args.sample_id}.reads.tsv"
-    augmented.to_csv(reads_path, sep="\t", index=False)
-
-    coverage_path = output_dir / f"{args.sample_id}.cluster_coverage.tsv"
-    coverage.to_csv(coverage_path, sep="\t", index=False)
-
-    n_recruited = int((augmented["recruited"] == 1).sum())
+    n_recruited = int(augmented["recruited"].sum())
     clusters = coverage[coverage["row_type"] == "cluster"]
     unassigned = coverage[coverage["row_type"] == "unassigned"]
-    print(f"Recruited {n_recruited}/{len(ambiguous)} ambiguous overhangs into "
+    print(f"Recruited {n_recruited}/{len(ambiguous)} held overhangs into "
           f"{len(clusters)} clusters")
     if not unassigned.empty:
         by_reason = unassigned.groupby("reason")["n_recruited"].sum().to_dict()
         print(f"Left unassigned: {by_reason}")
-    print(f"-> {reads_path} ({len(augmented)} total reads)")
-    print(f"-> {coverage_path}")
+    print(f"-> {args.output_reads} ({len(augmented)} total reads)")
+    print(f"-> {args.output_stats}")
 
 
 if __name__ == "__main__":

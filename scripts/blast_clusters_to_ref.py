@@ -1,7 +1,7 @@
 # purpose: BLAST overhang-cluster representative sequences (overhang clusters
 # from scripts/overhangs.py, clustered by either scripts/cluster_overhangs_edlib.py
-# or the older scripts/combine_cdhit_clusters.py -- both produce the same
-# reads.tsv contract this script consumes) against the masked (IS-excised)
+# then recruit_ambiguous_overhangs.py -- the clustered-reads table this script
+# consumes) against the masked (IS-excised)
 # E. coli reference genomes, and determine whether the IS-element insertion
 # each overhang came from actually DISRUPTED a gene.
 #
@@ -31,14 +31,13 @@
 # for side=="left" the junction-adjacent genomic position is `send`; for
 # side=="right" it's `sstart`.
 #
-# input: one or more {sample} overhang-clustering output directories, each
-# already containing a {sample}.reads.tsv file (cluster_overhangs_edlib.py or
-# combine_cdhit_clusters.py output -- same column contract either way). A
-# "cluster" here is the unit (sample, is_element, side, cluster_id); singleton
-# clusters never appear in reads.tsv (both scripts drop them), so every
-# cluster this script sees has >= 2 member reads.
+# input: one or more clustered-reads tables (clusters/{sample}.parquet,
+# table_io.READS). A "cluster" here is the unit (sample, is_element, side,
+# cluster_id); clusters under min_cluster_size never appear in that table, so
+# every cluster this script sees has >= min_cluster_size member reads.
 #
-# output: one long-format TSV, one row per (cluster, ref_genome) hit that passed
+# output: one long-format table (table_io.HITS, every IS element of every input
+# sample together), one row per (cluster, ref_genome) hit that passed
 # the identity/coverage thresholds, plus one row per cluster with no passing hit
 # in any of the 6 genomes (ref_genome/hit fields left empty, hit_type="no_hit").
 # A cluster can therefore appear on multiple rows if its rep sequence hits more
@@ -57,10 +56,10 @@
 #
 # usage:
 #   python blast_clusters_to_ref.py \
-#       --cluster_dirs /n/scratch/.../clusters/SRR8275060 /n/scratch/.../clusters/SRR8456430 ... \
+#       --reads /n/scratch/.../clusters/SRR8275060.parquet /n/scratch/.../clusters/SRR8456430.parquet ... \
 #       --blastdb /home/hua575/baymlab/mapping/ref_genomes/blastdb/ecoli_masked_combined \
 #       --ref_genomes_dir /home/hua575/baymlab/mapping/ref_genomes/ecoli \
-#       --output clusters_blasted.tsv
+#       --accessions GCA_000005845.2 ... --output clusters_blasted.parquet
 
 import argparse
 import subprocess
@@ -70,6 +69,8 @@ from pathlib import Path
 
 import pandas as pd
 from Bio import SeqIO
+
+from table_io import HITS, read_table, write_table
 
 BLASTN_BIN = "/home/hua575/miniconda3/envs/blast/bin/blastn"
 
@@ -161,27 +162,27 @@ def load_est_coverage(read_stats_paths, genome_sizes_path) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 1. gather cluster representatives from combine_cdhit_clusters.py's reads.tsv
+# 1. gather cluster representatives from the clustered-reads tables
 # ---------------------------------------------------------------------------
 
-def gather_cluster_reps(cluster_dirs: list[Path]) -> pd.DataFrame:
+def gather_cluster_reps(reads_paths: list[Path]) -> pd.DataFrame:
     """
     One row per (sample, is_element, side, cluster_id): its representative
     sequence and how many member reads it has.
     """
     rows = []
-    for cluster_dir in cluster_dirs:
-        for reads_tsv in sorted(cluster_dir.glob("*.reads.tsv")):
-            df = pd.read_csv(reads_tsv, sep="\t", dtype={"pos": str})
-            if df.empty:
-                continue
-            grouped = df.groupby(
-                ["sample", "is_element", "side", "cluster_id"], as_index=False
-            ).agg(
-                n_seqs=("read_id", "count"),
-                rep_seq=("representative_sequence", "first"),
-            )
-            rows.append(grouped)
+    for reads_path in reads_paths:
+        df = read_table(reads_path, columns=["sample", "is_element", "side", "cluster_id",
+                                             "read_id", "representative_sequence"])
+        if df.empty:
+            continue
+        grouped = df.groupby(
+            ["sample", "is_element", "side", "cluster_id"], as_index=False
+        ).agg(
+            n_seqs=("read_id", "count"),
+            rep_seq=("representative_sequence", "first"),
+        )
+        rows.append(grouped)
 
     if not rows:
         return pd.DataFrame(
@@ -362,6 +363,28 @@ def run_blast(query_fasta: Path, blastdb: str, threads: int = 8) -> pd.DataFrame
         return pd.DataFrame(columns=BLAST_COLUMNS)
     df = pd.read_csv(StringIO(result.stdout), sep="\t", names=BLAST_COLUMNS)
     return df
+
+
+def restrict_to_own_assembly(blast_df: pd.DataFrame, clusters: pd.DataFrame,
+                             accessions: list[str]) -> pd.DataFrame:
+    """For a sample whose own assembly is one of the reference genomes (its
+    sample name is one of --accessions), keep only hits to that assembly. Its
+    flanks are by definition in its own genome, while a hit to another sample's
+    assembly or a public reference only says where a similar sequence sits in a
+    different strain -- and for an unrelated species (Brigham-2/4 are not E.
+    coli) it is noise. Samples with no assembly of their own keep every hit.
+    sseqid is "{accession}__{contig}" (see candidate_hits_per_genome)."""
+    if blast_df.empty:
+        return blast_df
+    own = set(accessions)
+    sample = blast_df["qseqid"].map(dict(zip(clusters["cluster_key"], clusters["sample"])))
+    ref = blast_df["sseqid"].str.split("__", n=1).str[0]
+    keep = ~sample.isin(own) | (ref == sample)
+    restricted = sorted(set(sample[sample.isin(own)]))
+    if restricted:
+        print(f"  own-assembly only for {', '.join(restricted)}: "
+              f"dropped {int((~keep).sum())} HSPs to other references")
+    return blast_df[keep]
 
 
 # best_hit_per_genome() used to collapse straight to the single highest-bitscore
@@ -597,50 +620,13 @@ def assemble_table(clusters: pd.DataFrame, hits: pd.DataFrame, intervals: dict,
 
 
 # ---------------------------------------------------------------------------
-# 5. write one TSV per (sample, is_element) -- one zip per QUERY sample (the
-#    SRA accession the clusters came from), containing one "{is_element}.tsv"
-#    per IS element found in that sample. Rows that hit a ref genome and rows
-#    that hit nothing live in the SAME per-IS table: "ref_genome" says which
-#    genome the hit landed in, and "hit_type" is "no_hit" (with ref_genome
-#    empty) for clusters that matched none of the 6 -- no separate no-hit
-#    bucket, since which genomes DIDN'T match is just as useful to see
-#    side-by-side with the ones that did.
-#
-# Written straight into the zip via writestr so no loose file ever touches
-# disk -- this pipeline has already blown /n/scratch's inode quota once from
-# unbounded small-file accumulation (see Snakefile's clip_and_cluster rule
-# comment), so anything that fans out per-sample/per-IS-element gets zipped
-# rather than left as loose files.
-# ---------------------------------------------------------------------------
-
-def write_split_tables(final: pd.DataFrame, output_dir: Path) -> None:
-    import zipfile
-    from io import StringIO
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    n_files = 0
-    for sample, sample_df in final.groupby("sample"):
-        zip_path = output_dir / f"{sample}.zip"
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for is_element, grp in sample_df.groupby("is_element"):
-                buf = StringIO()
-                grp.to_csv(buf, sep="\t", index=False)
-                zf.writestr(f"{is_element}.tsv", buf.getvalue())
-                n_files += 1
-
-    print(f"Wrote {n_files} per-IS-element tables into "
-          f"{final['sample'].nunique()} per-sample zip archives under {output_dir}/")
-
-
-# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--cluster_dirs", nargs="+", required=True,
-                    help="one or more {sample}'s overhang-clustering output dirs (containing *.reads.tsv)")
+    p.add_argument("--reads", nargs="+", required=True,
+                    help="one or more clustered-reads tables (clusters/{sample}.parquet)")
     p.add_argument("--blastdb", required=True,
                     help="path prefix of the combined masked-genome BLAST db")
     p.add_argument("--ref_genomes_dir", required=True,
@@ -650,17 +636,17 @@ def main():
                          "what --blastdb was built from, e.g. 'no_IS' (default) or 'no_IS_v2'")
     p.add_argument("--accessions", nargs="+", required=True,
                     help="ref genome accessions making up --blastdb (must match its sseqid prefixes)")
-    p.add_argument("--output_dir", required=True,
-                    help="output directory; writes {output_dir}/{sample}.zip, each containing "
-                         "one {is_element}.tsv (ref_genome/hit_type columns note which genome, "
-                         "if any, each cluster hit)")
+    p.add_argument("--output", required=True,
+                    help="hits table (.parquet) covering every input sample and IS element "
+                         "(ref_genome/hit_type columns note which genome, if any, each "
+                         "cluster hit)")
     p.add_argument("--tmp_dir", default=None,
                     help="dir for the intermediate BLAST query FASTA (deleted by the caller "
-                         "afterward, e.g. a job's $TMPDIR). Defaults to --output_dir, which is "
-                         "fine for one-off/ad hoc runs, but MUST be set to a per-job-unique dir "
-                         "(not shared --output_dir) when multiple invocations of this script run "
-                         "concurrently against the same --output_dir -- otherwise their query "
-                         "FASTAs collide on the same filename.")
+                         "afterward, e.g. a job's $TMPDIR). Defaults to --output's folder, which "
+                         "is fine for one-off/ad hoc runs, but MUST be set to a per-job-unique "
+                         "dir when multiple invocations of this script write into the same "
+                         "folder concurrently -- otherwise their query FASTAs collide on the "
+                         "same filename.")
     p.add_argument("--max_pair_gap", type=float, default=DEFAULT_MAX_PAIR_GAP,
                     help="max bp between a left and right overhang's junction positions for "
                          "select_hits to treat them as the same insertion junction. MUST match "
@@ -674,19 +660,26 @@ def main():
                     help="run_accession -> genome_size TSV from "
                          "scripts/build_genome_size_table.py")
     p.add_argument("--threads", type=int, default=8)
+    p.add_argument("--own_assembly_only", action="store_true",
+                    help="for a sample whose name is one of --accessions (its own "
+                         "assembly is a reference), keep only hits to that assembly")
     args = p.parse_args()
 
-    cluster_dirs = [Path(d) for d in args.cluster_dirs]
     ref_genomes_dir = Path(args.ref_genomes_dir)
-    output_dir = Path(args.output_dir)
-    tmp_dir = Path(args.tmp_dir) if args.tmp_dir else output_dir
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(args.tmp_dir) if args.tmp_dir else output.parent
 
     print("Gathering cluster representatives...")
-    clusters = gather_cluster_reps(cluster_dirs)
+    clusters = gather_cluster_reps([Path(r) for r in args.reads])
     print(f"  {len(clusters)} clusters across {clusters['sample'].nunique() if len(clusters) else 0} samples")
 
     if clusters.empty:
-        print("No clusters found -- nothing to write.")
+        # a sample with no clusters at all (every element/side under
+        # min_cluster_size) still gets a table -- empty, so it reads as "no
+        # insertions" rather than as a missing output
+        write_table(pd.DataFrame(), output, HITS)
+        print(f"No clusters found -- wrote empty {output}")
         return
 
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -696,6 +689,8 @@ def main():
     print("Running blastn against masked ref genomes...")
     blast_df = run_blast(query_fasta, args.blastdb, threads=args.threads)
     print(f"  {len(blast_df)} raw HSPs")
+    if args.own_assembly_only:
+        blast_df = restrict_to_own_assembly(blast_df, clusters, args.accessions)
 
     candidates = candidate_hits_per_genome(blast_df, clusters)
     hits = select_hits(candidates, clusters, max_gap=args.max_pair_gap)
@@ -713,7 +708,9 @@ def main():
 
     print("Classifying hits and assembling final table...")
     final = assemble_table(clusters, hits, intervals, est_coverage)
-    write_split_tables(final, output_dir)
+    write_table(final, output, HITS)
+    print(f"Wrote {len(final)} rows ({final['is_element'].nunique()} IS elements, "
+          f"{final['sample'].nunique()} samples) to {output}")
 
 
 if __name__ == "__main__":
